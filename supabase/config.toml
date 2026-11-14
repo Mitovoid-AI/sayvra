@@ -1,0 +1,20 @@
+# Sayvra's server on Supabase: sign-in, plans and usage, the Groq proxy and Polar payments.
+# Deployed by .github/workflows/server.yml; the project itself is linked there by its ref.
+project_id = "sayvra"
+
+# The functions check the sign-in themselves (supabase.auth.getUser), so the gateway's JWT check is off.
+# polar-webhook has no user at all: it checks Polar's signature instead.
+[functions.groq]
+verify_jwt = false
+
+[functions.account]
+verify_jwt = false
+
+[functions.checkout]
+verify_jwt = false
+
+[functions.portal]
+verify_jwt = false
+
+[functions.polar-webhook]
+verify_jwt = false
