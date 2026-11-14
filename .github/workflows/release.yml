@@ -9,6 +9,8 @@ name: Release
 on:
   push:
     branches: [main]
+    # Server-only changes (server.yml deploys those) don't need a new app release.
+    paths-ignore: ["supabase/**", ".github/workflows/server.yml"]
   workflow_dispatch:
 
 permissions:
