@@ -39,7 +39,8 @@ logging.basicConfig(
 log = logging.getLogger("app")
 
 UI_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "ui"
-# Bump when onboarding changes so existing users go through the new flow once.
+# Which setup a user finished, saved in settings. Once any setup is finished it never comes back with an update,
+# even when the setup itself changes: only "Run setup again" in Settings shows it again.
 ONBOARDING_VERSION = 2
 HOTKEY_LABELS = {"ctrl": "Ctrl", "cmd": "Win", "alt": "Alt", "shift": "Shift"}
 
@@ -51,6 +52,9 @@ HINT_SECONDS = 2  # how long the spoken commands show above the pill after the s
 TAP_SECONDS = 0.35  # a press shorter than this may be the first of the two taps
 DOUBLE_TAP_GAP = 0.4  # how long after that first tap a second press still counts
 UPDATE_PROMPTS_PER_DAY = 3  # the "new version" dialog shows on opening the window at most this often a day
+# PortAudio reads the mic list once; while the saved mic (earbuds, say) is missing from it, it's read again
+# before a dictation at most this often (a read takes ~30 ms).
+MIC_RESCAN_SECONDS = 10
 
 
 def _is_rate_limit(e: Exception) -> bool:
@@ -140,10 +144,12 @@ class Api:
         self._window = None
         self._recorder = Recorder()
         self._clips: queue.Queue = queue.Queue()
-        self._dictation_on = store.settings().get("onboarded") == ONBOARDING_VERSION
+        self._dictation_on = bool(store.settings().get("onboarded"))
         self._recording = False
         self._meter = None
         self._peak = 0
+        self._mic_lock = threading.Lock()  # reading the mic list again must not overlap opening the mic
+        self._rescanned = 0.0
         self._pill = Pill(level=lambda: self._recorder.level, on_pick=self._pick)
         self._targets: dict[str, int] = {}  # saved clip -> the window it was spoken into (this run only)
         # Works out the mode (context.py) while the user speaks, so it adds no wait after they let go.
@@ -187,7 +193,7 @@ class Api:
         self._pill.choices("", False)
         self._pill.show("listening")
         try:
-            self._recorder.start(device=resolve_device(store.settings().get("mic")))
+            self._start_mic()
             self._recording = True
             self._emit("recording")
         except Exception as e:
@@ -197,6 +203,31 @@ class Api:
             return
         self._mode = self._detector.submit(context.detect, ctypes.windll.user32.GetForegroundWindow())
         self._mode.add_done_callback(self._show_mode)
+
+    def _start_mic(self):
+        """Starts recording from the saved mic. PortAudio reads the mic list once, and Windows renumbers mics when
+        earbuds connect or drop: so a saved mic missing from the list gets the list read again first, and a
+        failed start (a stale device number) gets it read again and one more try."""
+        with self._mic_lock:
+            name = store.settings().get("mic")
+            if (name and resolve_device(name) is None and not self._meter
+                    and time.monotonic() - self._rescanned > MIC_RESCAN_SECONDS):
+                self._rescan_mics()
+            try:
+                self._recorder.start(device=resolve_device(name))
+            except Exception as e:
+                if self._meter:
+                    raise  # the setup's mic test holds a stream open, so the list can't be read again now
+                log.warning("mic start failed (%s); reading the mic list again", e)
+                self._rescan_mics()
+                self._recorder.start(device=resolve_device(name))
+
+    def _rescan_mics(self):
+        """Call with _mic_lock held and no stream open."""
+        t0 = time.perf_counter()
+        names = [n for n, _ in list_input_devices(rescan=True)]
+        self._rescanned = time.monotonic()
+        log.info("mic list read again in %.0f ms: %s", (time.perf_counter() - t0) * 1000, names)
 
     def _show_mode(self, mode: Future):
         """Adds the detected mode to the pill ("Listening · AI prompt") and its button, and, for HINT_SECONDS,
@@ -393,7 +424,7 @@ class Api:
         log.info("ui connected")
         s = store.settings()
         return {
-            "onboarded": s.get("onboarded") == ONBOARDING_VERSION,
+            "onboarded": bool(s.get("onboarded")),
             "profile": store.profile(),
             "hotkey": [HOTKEY_LABELS.get(k, k.upper()) for k in config.HOTKEY.split("+")],
             "hotkey_ids": config.HOTKEY.split("+"),
@@ -528,10 +559,14 @@ class Api:
 
     # ---------- microphone ----------
     def mics(self, rescan: bool = False) -> dict:
-        if rescan and (self._recording or self._meter):
-            rescan = False  # PortAudio can't rescan while a stream is open
-        devices = [{"name": n, "label": label, "bluetooth": is_bluetooth(n)}
-                   for n, label in list_input_devices(rescan=rescan)]
+        """The mics for the page's lists; rescan reads them again (earbuds connected since Sayvra started)."""
+        with self._mic_lock:
+            if rescan and (self._recorder.active or self._meter):
+                rescan = False  # PortAudio can't rescan while a stream is open
+            found = list_input_devices(rescan=rescan)
+            if rescan:
+                self._rescanned = time.monotonic()
+        devices = [{"name": n, "label": label, "bluetooth": is_bluetooth(n)} for n, label in found]
         saved = store.settings().get("mic")
         return {"devices": devices, "selected": saved if any(d["name"] == saved for d in devices) else None}
 

@@ -294,8 +294,16 @@ async function fillMicSelects(rescan = false) {
   const {devices, selected} = await api.mics(rescan);
   const html = `<option value="">System default</option>` + devices.map(d =>
     `<option value="${esc(d.name)}" ${d.name === selected ? 'selected' : ''}>${esc(d.label)}${d.bluetooth ? ' (Bluetooth)' : ''}</option>`).join('');
+  if (html === fillMicSelects.html) return;  // unchanged: an open dropdown isn't redrawn under the pointer
+  fillMicSelects.html = html;
   ['#homeMic', '#setMic'].forEach(id => { $(id).innerHTML = html; });
 }
+// Reaching for a mic dropdown reads the mic list again, so earbuds connected since Sayvra started show up.
+['#homeMic', '#setMic'].forEach(id => ['pointerenter', 'focus'].forEach(kind => $(id).addEventListener(kind, () => {
+  if (Date.now() - (fillMicSelects.at || 0) < 3000) return;
+  fillMicSelects.at = Date.now();
+  fillMicSelects(true);
+})));
 function setStatus(kind, text) {
   const s = $('#status'), b = $('#banner');
   s.className = 'status ' + kind; s.querySelector('span').textContent = text;
@@ -427,7 +435,7 @@ async function checkUpdate(manual = false) {
     $('#updateModal').classList.remove('hidden'); $('#updGet').focus();
     if (updState === 'downloading') followDownload();
   } else if (manual) {
-    toast(!u.latest ? 'Couldn’t check for updates. Check your internet connection.'
+    toast(!u.latest ? 'Couldn’t reach GitHub to check for updates. Try again in a minute.'
       : u.current === 'dev' ? `This is a development build. The latest release is ${u.latest}.`
       : `You’re on the latest version (${u.current}).`, !u.latest);
   }

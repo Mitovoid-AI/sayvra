@@ -65,10 +65,20 @@ class Recorder:
     def start(self, device: int | None = None):
         self._chunks = []
         self.level = 0
-        self._stream = sd.RawInputStream(
+        stream = sd.RawInputStream(
             device=device, samplerate=self.sample_rate, channels=1, dtype="int16", callback=self._callback
         )
-        self._stream.start()
+        try:
+            stream.start()
+        except Exception:
+            stream.close()  # a half-opened stream would block reading the device list again
+            raise
+        self._stream = stream
+
+    @property
+    def active(self) -> bool:
+        """A stream is open (then the mic list can't be read again)."""
+        return self._stream is not None
 
     def stop(self) -> tuple[bytes, float]:
         """Stops recording; returns (wav_bytes, seconds)."""
