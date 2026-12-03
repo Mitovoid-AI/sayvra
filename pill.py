@@ -1,7 +1,8 @@
 """The pill above the taskbar while you dictate: wave bars that follow the mic while the shortcut is held,
-then "Cleaning up", or a short message. It is a plain Win32 layered window drawn with Pillow rather than a
-webview: it needs real transparency (WebView2 can't do layered windows), must never take focus (the paste
-has to land in the app in use) and lets clicks pass through. One thread owns the window and draws it."""
+with buttons above it to pick this dictation's style (and English), then "Cleaning up", or a short message.
+It is a plain Win32 layered window drawn with Pillow rather than a webview: it needs real transparency
+(WebView2 can't do layered windows), must never take focus (the paste has to land in the app in use) and lets
+clicks pass through everywhere but the buttons. One thread owns the window and draws it."""
 import ctypes
 import ctypes.wintypes as w
 import logging
@@ -33,6 +34,11 @@ user32.DestroyWindow.argtypes = [w.HWND]
 user32.PeekMessageW.argtypes = [ctypes.POINTER(w.MSG), w.HWND, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
 user32.TranslateMessage.argtypes = [ctypes.POINTER(w.MSG)]
 user32.DispatchMessageW.argtypes = [ctypes.POINTER(w.MSG)]
+user32.SetWindowLongW.argtypes = [w.HWND, ctypes.c_int, w.LONG]
+user32.ScreenToClient.argtypes = [w.HWND, ctypes.POINTER(w.POINT)]
+user32.LoadCursorW.argtypes = [w.HINSTANCE, ctypes.c_void_p]
+user32.LoadCursorW.restype = w.HANDLE
+user32.SetCursor.argtypes = [w.HANDLE]
 gdi32.CreateCompatibleDC.argtypes = [w.HDC]
 gdi32.CreateCompatibleDC.restype = w.HDC
 gdi32.SelectObject.argtypes = [w.HDC, w.HGDIOBJ]
@@ -66,26 +72,37 @@ gdi32.CreateDIBSection.argtypes = [w.HDC, ctypes.POINTER(BITMAPINFOHEADER), ctyp
 gdi32.CreateDIBSection.restype = w.HBITMAP
 
 
-# Click-through, see-through, no taskbar button, always on top, never activated.
+# Click-through, see-through, no taskbar button, always on top, never activated. While listening the
+# click-through flag (TRANSPARENT) is lifted so the style buttons take clicks; see-through pixels still pass
+# clicks on, and NOACTIVATE keeps the user's app in front.
 EX_STYLE = 0x80000 | 0x20 | 0x80 | 0x8 | 0x8000000  # LAYERED | TRANSPARENT | TOOLWINDOW | TOPMOST | NOACTIVATE
+CLICK_THROUGH = 0x20
+# The buttons above the pill while listening: a style for this dictation, and English, which goes with any style.
+BUTTONS = [("ai", "AI prompt"), ("whatsapp", "WhatsApp"), ("default", "Email"), ("english", "English")]
 INK, CREAM, MINT, AMBER, MUTED = (22, 20, 27), (251, 249, 246), (127, 224, 194), (244, 162, 89), (150, 146, 156)
 SHAPE = [.35, .5, .7, .85, .95, 1, .95, .85, .7, .5, .35]  # bar heights, tallest in the middle
 SS = 2  # draw at 2x and scale down, for smooth edges
 
 
 class Pill:
-    # Logical px. The pill sits centred, 10 px above the bottom; the command hints go in the space above it.
-    WIDTH, HEIGHT, MARGIN, STRIP = 300, 190, 6, 72
+    # Logical px. The pill sits centred, 10 px above the bottom; the style buttons and command hints go in the
+    # space above it.
+    WIDTH, HEIGHT, MARGIN, STRIP = 340, 240, 6, 72
     MESSAGE_SECONDS = 2
     FPS = 30
 
-    def __init__(self, level):
-        """level() returns the mic loudness, 0-100, for the bars."""
+    def __init__(self, level, on_pick=None):
+        """level() returns the mic loudness, 0-100, for the bars. on_pick(kind) is called (on its own thread)
+        when a button above the pill is clicked: a style from BUTTONS, or "english"."""
         self._level = level
+        self._on_pick = on_pick
         self._states: queue.Queue = queue.Queue()
         self._shadows: dict[int, Image.Image] = {}
         self._hints: tuple[list[str], float, float] = ([], 0.0, 0.0)  # lines, shown at, hidden at
         self._card: tuple[list[str], Image.Image | None] = ([], None)  # the hint card last drawn, and its lines
+        self._choice: tuple[str, bool] = ("", False)  # the style lit on the buttons, and whether English is
+        self._row: tuple = (None, None, [])  # the buttons last drawn: their choice, image, and boxes in it
+        self._buttons: list[tuple[str, float, float, float, float]] = []  # boxes on screen now, for clicks
         threading.Thread(target=self._run, daemon=True, name="pill").start()
 
     def show(self, state: str, text: str = "", seconds: float = MESSAGE_SECONDS):
@@ -97,6 +114,10 @@ class Pill:
         """Shows spoken commands above the pill, while it is listening, for seconds."""
         self._states.put(("hints", lines, seconds))
 
+    def choices(self, style: str, english: bool):
+        """Lights the style ("ai", "whatsapp", "default" or "" for none yet) and English on the buttons."""
+        self._states.put(("choices", (style, english), 0))
+
     def close(self):
         self._states.put(("quit", "", 0))
 
@@ -105,7 +126,7 @@ class Pill:
         # Per-monitor DPI aware for this thread, whatever the process is at the time (pywebview sets the
         # process later): the pill is then measured and drawn in real pixels, sharp at 125% or 150%.
         user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-        self._proc = WNDPROC(lambda h, m, wp, lp: user32.DefWindowProcW(h, m, wp, lp))  # kept: ctypes needs it alive
+        self._proc = WNDPROC(self._wndproc)  # kept: ctypes needs it alive
         hinst = kernel32.GetModuleHandleW(None)
         wc = WNDCLASSEXW(cbSize=ctypes.sizeof(WNDCLASSEXW), lpfnWndProc=self._proc, hInstance=hinst,
                          lpszClassName="SayloPill")
@@ -137,6 +158,33 @@ class Pill:
                 pass
         return ImageFont.load_default(round(size))
 
+    def _button_at(self, x: int, y: int) -> str | None:
+        return next((kind for kind, x0, y0, x1, y1 in self._buttons if x0 <= x <= x1 and y0 <= y <= y1), None)
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        """Clicks on the style buttons. The pill never takes focus, so the click doesn't move the user's
+        cursor out of the app they're dictating into."""
+        if msg == 0x21:  # WM_MOUSEACTIVATE
+            return 3  # MA_NOACTIVATE
+        if msg == 0x201:  # WM_LBUTTONDOWN, at x, y in the window
+            kind = self._button_at(ctypes.c_short(lp & 0xFFFF).value, ctypes.c_short((lp >> 16) & 0xFFFF).value)
+            if kind and self._on_pick:
+                threading.Thread(target=self._on_pick, args=(kind,), daemon=True).start()
+            return 0
+        if msg == 0x20:  # WM_SETCURSOR: a hand over a button
+            pt = w.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.ScreenToClient(hwnd, ctypes.byref(pt))
+            if self._button_at(pt.x, pt.y):
+                user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(32649)))  # IDC_HAND
+                return 1
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _clickable(self, on: bool):
+        user32.SetWindowLongW(self._hwnd, -20, EX_STYLE & ~CLICK_THROUGH if on else EX_STYLE)  # GWL_EXSTYLE
+        if not on:
+            self._buttons = []
+
     def _pump(self):
         msg = w.MSG()
         while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE
@@ -150,7 +198,7 @@ class Pill:
             log.exception("couldn't create the listening pill")
             return
         state, content, shown, appear, smooth = "hidden", ("listening", ""), False, 0.0, 0.0
-        hide_at, last = None, time.perf_counter()
+        hide_at, last, clickable = None, time.perf_counter(), False
         while True:
             self._pump()  # a hidden window must still answer system broadcasts
             try:
@@ -160,6 +208,8 @@ class Pill:
                     return
                 if kind == "hints":
                     self._hints = (text, time.perf_counter(), time.perf_counter() + seconds)
+                elif kind == "choices":
+                    self._choice = text
                 else:
                     state = kind
                     if state != "hidden":
@@ -170,6 +220,9 @@ class Pill:
             now = time.perf_counter()
             if hide_at and now > hide_at:
                 state, hide_at = "hidden", None
+            if clickable != (state in ("listening", "locked")):
+                clickable = not clickable
+                self._clickable(clickable)
             dt, last = now - last, now
             target = 0.0 if state == "hidden" else 1.0
             if target and not shown:
@@ -236,6 +289,13 @@ class Pill:
         d.text((x + lead + 10 * k, cy), label, font=self._font, fill=(*CREAM, 255), anchor="lm")
         frame = Image.new("RGBA", (self._w, self._h), (0, 0, 0, 0))
         frame.alpha_composite(canvas.reduce(SS), (0, self._h - strip))  # reduce(): a fast, exact 1/SS downscale
+        above = self._h - strip + top / SS  # the top of what's drawn so far; the next piece goes above it
+        if state in ("listening", "locked"):
+            row, boxes = self._button_row(k)
+            rx, ry = (self._w - row.width) // 2, round(above - 8 * self._scale - row.height)
+            frame.alpha_composite(row, (rx, ry))
+            self._buttons = [(kind, rx + x0, ry + y0, rx + x1, ry + y1) for kind, x0, y0, x1, y1 in boxes]
+            above = ry
         lines, shown_at, until = self._hints
         if state == "listening" and lines and now < until:
             card = self._hint_card(lines, k)
@@ -243,8 +303,7 @@ class Pill:
             if fade < 1:
                 card = card.copy()
                 card.putalpha(card.getchannel("A").point(lambda v: round(v * fade)))
-            pill_top = self._h - strip + top / SS
-            frame.alpha_composite(card, ((self._w - card.width) // 2, round(pill_top - 8 * self._scale - card.height)))
+            frame.alpha_composite(card, ((self._w - card.width) // 2, round(above - 8 * self._scale - card.height)))
         # Premultiplied BGRA is what UpdateLayeredWindow wants.
         r, g, b, a = frame.convert("RGBa").split()
         data = Image.merge("RGBa", (b, g, r, a)).tobytes()
@@ -274,3 +333,26 @@ class Pill:
                 y += line_h
             self._card = (lines, card.reduce(SS))
         return self._card[1]
+
+    def _button_row(self, k):
+        """The style buttons and English, the picked ones in mint. Drawn once per choice; returns the row and
+        each button's box in it (1x px), for clicks."""
+        if self._row[0] != self._choice:
+            style, english = self._choice
+            pad, gap, h = 12 * k, 6 * k, 28 * k
+            widths = [self._hint_font.getlength(label) + 2 * pad for _, label in BUTTONS]
+            extra = 8 * k  # English stands a little apart: it goes with any style
+            row = Image.new("RGBA", (round(sum(widths) + gap * (len(BUTTONS) - 1) + extra) + 2 * SS, round(h) + 2 * SS))
+            d = ImageDraw.Draw(row)
+            boxes, x = [], SS
+            for (kind, label), wd in zip(BUTTONS, widths):
+                x += extra if kind == "english" else 0
+                on = english if kind == "english" else kind == style
+                d.rounded_rectangle([x, SS, x + wd, SS + h], radius=h / 2, fill=(*(MINT if on else INK), 255),
+                                    outline=(255, 255, 255, 26 if on else 46), width=max(1, round(k)))
+                d.text((x + wd / 2, SS + h / 2), label, font=self._hint_font, fill=(*(INK if on else CREAM), 255),
+                       anchor="mm")
+                boxes.append((kind, x / SS, 0, (x + wd) / SS, row.height / SS))
+                x += wd + gap
+            self._row = (self._choice, row.reduce(SS), boxes)
+        return self._row[1], self._row[2]

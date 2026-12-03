@@ -122,22 +122,26 @@ def detect(hwnd: int) -> str:
 # - sentences made only of command words, with Sayvra's name among them: "Switch mode. Sayvra. Use AI prompt mode."
 # A sentence with any other words is text, so "my buddy Sayvra" or "WhatsApp mode is great" is written as said.
 # Sayvra's name, its old name Saylo (still accepted), plus what Whisper has written for them ("Shallow",
-# "Hello"); these only count before a command.
-_WAKE = (r"(?:sayvra|say vra|sayvera|say vera|saivra|savra|sevra|sayva|say bra|sabra|zavra"
-         r"|saylo|say lo|say low|saylow|sailo|salo|sayla|silo|sylo|shailo|shylo|shilo|seylo|say hello"
-         r"|shallow|hello|hallo|halo|solo|sello|shello)")
-_MODE_WORDS = {"ai": r"ai prompt|eia prompt|prompt|ai|eia|coding",  # "EIA": Whisper's "AI"
-               "whatsapp": r"whatsapp|whats app|what's app|chat|texting",
-               "default": r"email|e-mail|mail|normal|default|notes?|standard"}
-_PREFIX = re.compile(rf"(?:(?:hey|hi|ok|okay|hesh)[\s,.!]*)?{_WAKE}[\s,.!:;-]+", re.IGNORECASE)
+# "Hello", "Hey shell", "Aishello": "Hey" glued on), and the same in Hindi script, which Whisper uses when it
+# takes the speaker for Hindi ("जेश सावरा, वर्टसेप मोड"). These only count before a command.
+_WAKE = (r"(?:(?:ai|ay|hay|hai|he|hesh|esh)?(?:sayvra|sayvera|saivra|savra|sevra|sayva|sabra|zavra"
+         r"|saylo|saylow|sailo|salo|sayla|silo|sylo|shailo|shylo|shilo|seylo"
+         r"|shallow|hello|hallo|halo|solo|sello|shello)"
+         r"|say vra|say vera|say bra|say lo|say low|say hello|shell"
+         r"|सायवरा|सायव्रा|सेवरा|सावरा|सैवरा|सायलो|सेलो|शैलो|हेलो|हैलो)")
+_MODE_WORDS = {"ai": r"ai prompt|eia prompt|prompt|ai|eia|coding|एआई प्रॉम्प्ट|एआई प्रोम्प्ट|प्रॉम्प्ट|प्रोम्प्ट|एआई",  # "EIA": Whisper's "AI"
+               "whatsapp": r"whatsapp|whats app|what's app|chat|texting|वर्टसेप|व्हाट्सएप|व्हाट्सऐप|वॉट्सऐप|वॉट्सएप|वाट्सएप|व्हाट्सअप",
+               "default": r"email|e-mail|mail|normal|default|notes?|standard|ईमेल|इमेल|मेल"}
+_PREFIX = re.compile(rf"(?:(?:hey|hi|ok|okay|hesh|जेश|हेश|हे|है|ऐ)[\s,.!।]*)?{_WAKE}[\s,.!:;।-]+", re.IGNORECASE)
 _ATOM = re.compile(
     rf"(?:(?:(?:shift|switch|change|go|move)\s+(?:it\s+)?(?:to\s+)?|use\s+)?(?:the\s+)?"
-    rf"(?P<mode>{'|'.join(_MODE_WORDS.values())})\s+(?:mode|style)\b"
-    r"|(?P<translate>translate(?:\s+(?:it|this|everything|all))?(?:\s+(?:to|into|in))?\s+english|english\s+translation)\b)"
-    r"[\s,.!:;-]*(?:(?:and|also|then)\s+)?", re.IGNORECASE)
+    rf"(?P<mode>{'|'.join(_MODE_WORDS.values())})\s+(?:mode|style|मोड़|मोड|स्टाइल)(?!\w)"
+    r"|(?P<translate>translate(?:\s+(?:it|this|everything|all))?(?:\s+(?:to|into|in))?\s+english|english\s+translation"
+    r"|ट्रांसलेट(?:\s+टू)?\s+इंग्लिश)(?!\w))"
+    r"[\s,.!:;।-]*(?:(?:and|also|then|और)\s+)?", re.IGNORECASE)
 _VOCAB = set("""hey hi ok okay please now sayvra vra sayvera vera saivra savra sevra sayva bra sabra zavra
     saylo say lo low saylow sailo salo sayla silo sylo shailo shylo shilo seylo hello
-    shallow hallo halo solo sello shello hesh
+    shallow hallo halo solo sello shello hesh shell
     switch shift change go move use to into in the a it this mode style translate translation english and also then on
     turn everything all whatsapp whats what's app chat texting ai eia prompt coding email e mail normal default note notes
     standard""".split())
@@ -150,18 +154,23 @@ def _words(text: str) -> list[str]:
     return re.findall(r"[a-z']+", text.lower())
 
 
+def _command_word(word: str) -> bool:
+    """A word a command-only sentence may contain: a command word, or Sayvra's name in any spelling."""
+    return word in _VOCAB or bool(re.fullmatch(_WAKE, word))
+
+
 def _mode_of(name: str) -> str:
     return next(k for k, pat in _MODE_WORDS.items() if re.fullmatch(pat, name, re.IGNORECASE))
 
 
 def parse_command(raw: str) -> tuple[str | None, bool, str]:
     """(mode or None, translate, the text left to write) for the commands in a dictation."""
-    sentences = re.split(r"(?<=[.!?])\s+", re.sub(r"\b[Aa]\.\s?[Ii]\.?", "AI", raw).strip())
+    sentences = re.split(r"(?<=[.!?।])\s+", re.sub(r"\b[Aa]\.\s?[Ii]\.?", "AI", raw).strip())
     mode, translate, text = None, False, []
     i = 0
     while i < len(sentences):
         run = i
-        while run < len(sentences) and (w := _words(sentences[run])) and all(x in _VOCAB for x in w):
+        while run < len(sentences) and (w := _words(sentences[run])) and all(map(_command_word, w)):
             run += 1
         words = _words(" ".join(sentences[i:run]))
         named = re.search(rf"\b{_WAKE}\b", " ".join(words))

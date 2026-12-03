@@ -144,11 +144,13 @@ class Api:
         self._recording = False
         self._meter = None
         self._peak = 0
-        self._pill = Pill(level=lambda: self._recorder.level)
+        self._pill = Pill(level=lambda: self._recorder.level, on_pick=self._pick)
         self._targets: dict[str, int] = {}  # saved clip -> the window it was spoken into (this run only)
         # Works out the mode (context.py) while the user speaks, so it adds no wait after they let go.
         self._detector = ThreadPoolExecutor(1, thread_name_prefix="context")
         self._mode: Future | None = None
+        self._picked: str | None = None  # a style clicked on the pill for this dictation, over the detected one
+        self._english = False  # English clicked on the pill for this dictation
         self._locked = False  # hands-free: listening until the next press
         self._skip_up = False  # the release after the locking or the stopping press isn't "let go"
         self._pressed_at = 0.0
@@ -177,10 +179,12 @@ class Api:
             if self._tap and self._recording:  # a second tap right after a short one: hands-free
                 self._tap.cancel()
                 self._tap, self._locked, self._skip_up = None, True, True
-                self._pill.show("locked", context.LABELS[self._mode.result()] if self._mode and self._mode.done() else "")
+                self._pill.show("locked", self._label())
                 self._emit("locked")
                 return
         self._pressed_at = time.perf_counter()
+        self._picked, self._english = None, False
+        self._pill.choices("", False)
         self._pill.show("listening")
         try:
             self._recorder.start(device=resolve_device(store.settings().get("mic")))
@@ -195,14 +199,40 @@ class Api:
         self._mode.add_done_callback(self._show_mode)
 
     def _show_mode(self, mode: Future):
-        """Adds the detected mode to the pill ("Listening · AI prompt") and, for HINT_SECONDS, the spoken
-        commands that can change it, while the user is still speaking."""
+        """Adds the detected mode to the pill ("Listening · AI prompt") and its button, and, for HINT_SECONDS,
+        the spoken commands that can change it, while the user is still speaking."""
         if self._recording and mode is self._mode:
+            self._pill.choices(self._style(), self._english)
             if self._locked:
-                self._pill.show("locked", context.LABELS[mode.result()])
+                self._pill.show("locked", self._label())
             else:
-                self._pill.show("listening", context.LABELS[mode.result()])
+                self._pill.show("listening", self._label())
                 self._pill.hints(context.hints(mode.result()), HINT_SECONDS)
+
+    def _style(self) -> str:
+        """This dictation's style: the one clicked on the pill, else the one detected ("" while looking)."""
+        if self._picked:
+            return self._picked
+        return self._mode.result() if self._mode and self._mode.done() else ""
+
+    def _label(self) -> str:
+        """The pill's text after "Listening ·": the style ("Email" once clicked), plus English when it's on."""
+        name = context.LABELS.get(self._style(), "") or ("Email" if self._picked == "default" else "")
+        return " + ".join(x for x in (name, "English" if self._english else "") if x)
+
+    def _pick(self, kind: str):
+        """A button on the pill was clicked while listening: a style, or English (on or off), for this dictation.
+        A spoken "Hey Sayvra, ... mode" still wins over a clicked style."""
+        with self._hot_lock:
+            if not self._recording:
+                return
+            if kind == "english":
+                self._english = not self._english
+            else:
+                self._picked = kind
+            self._pill.choices(self._style(), self._english)
+            self._pill.show("locked" if self._locked else "listening", self._label())
+        log.info("picked %s on the pill", kind)
 
     def _hot_up(self):
         with self._hot_lock:
@@ -229,7 +259,8 @@ class Api:
         if self._recording:
             self._recording = False
             wav, secs = self._recorder.stop()
-            self._clips.put((wav, secs, ctypes.windll.user32.GetForegroundWindow(), self._mode))
+            self._clips.put((wav, secs, ctypes.windll.user32.GetForegroundWindow(), self._mode, self._picked,
+                             self._english))
             self._pill.show("working")
             self._emit("processing")
 
@@ -278,9 +309,10 @@ class Api:
                            "you update the key in Settings." if _is_auth(error) else
                            "No connection. Your dictation is saved and will be sent automatically.")
 
-    def _save(self, wav: bytes, secs: float, hwnd: int, mode: Future | None) -> bool:
-        """Checks a new clip and saves it to be sent, with the mode detected for its app; False when there was
-        no speech to send."""
+    def _save(self, wav: bytes, secs: float, hwnd: int, mode: Future | None, picked: str | None = None,
+              english: bool = False) -> bool:
+        """Checks a new clip and saves it to be sent, with the style clicked on the pill or else the one
+        detected for its app, and English if clicked; False when there was no speech to send."""
         res = pipeline.Result(secs)
         reason = pipeline.skip_reason(wav, res)
         if reason:
@@ -292,7 +324,7 @@ class Api:
             detected = mode.result(timeout=2) if mode else "default"
         except Exception:  # still looking after 2 s: the standard cleanup is the safe choice
             detected = "default"
-        self._targets[store.add_pending(to_mp3(wav), secs, detected)] = hwnd
+        self._targets[store.add_pending(to_mp3(wav), secs, picked or detected, english)] = hwnd
         return True
 
     def _send_pending(self) -> Exception | None:
@@ -303,7 +335,7 @@ class Api:
             name, res = job["audio"], pipeline.Result(job["audio_s"])
             try:
                 pipeline.transcribe(store.audio_path(name).read_bytes(), "audio.mp3", res,
-                                    store.profile()["tone"], store.dictionary(), job["mode"])
+                                    store.profile()["tone"], store.dictionary(), job["mode"], job["translate"])
             except Exception as e:
                 if _retryable(e):
                     return e
@@ -314,8 +346,13 @@ class Api:
                 continue
             hwnd = self._targets.pop(name, 0)
             if res.skipped:
-                store.drop_pending(name)
                 log.info("clip=%.2fs skipped=%s raw=%r", res.seconds, res.skipped, res.raw)
+                if res.skipped == "no speech heard":  # silence Whisper turned into "Thank you."
+                    store.drop_pending(name)
+                else:  # words were heard (a command alone, say): kept in History with what was heard
+                    entry = store.finish_pending(name, "", res.raw, (time.time() - job["wall"]) * 1000, mode=res.mode,
+                                                 translate=res.translate, note=res.skipped)
+                    self._emit("kept", entry=entry)
                 if res.skipped == "only a command":
                     said = ("Translate to English" if res.translate and res.mode == job["mode"] else
                             f"{context.LABELS[res.mode] or 'Email'} mode" + (" + English" if res.translate else ""))
@@ -332,7 +369,7 @@ class Api:
                 pyperclip.copy("\n\n".join(ready))
             res.total_ms = (time.time() - job["wall"]) * 1000
             delayed = res.total_ms > RECONNECT_SECONDS * 1000
-            entry = store.finish_pending(name, res.text, res.raw, res.total_ms, mode=res.mode)
+            entry = store.finish_pending(name, res.text, res.raw, res.total_ms, mode=res.mode, translate=res.translate)
             log.info("clip=%.2fs mode=%s asr=%.0fms clean=%.0fms paste=%.0fms total=%.0fms by=%s pasted=%s raw=%r text=%r",
                      res.seconds, res.mode + ("+english" if res.translate else ""), res.asr_ms, res.clean_ms,
                      res.paste_ms, res.total_ms, res.cleaned_by,
@@ -404,12 +441,14 @@ class Api:
         res = pipeline.Result(entry.get("audio_s", 0))
         try:
             pipeline.transcribe(p.read_bytes(), "audio.mp3", res, store.profile()["tone"], store.dictionary(),
-                                entry.get("mode", "default"))
+                                entry.get("mode", "default"), entry.get("translate", False))
         except config.MissingKey:
             return {"ok": False, "error": "Add your Groq key in Settings first."}
         except httpx.HTTPError as e:
             log.warning("retry of %s failed: %s", name, e)
             return {"ok": False, "error": friendly_error(e)}
+        if res.skipped == "only a command":
+            return {"ok": False, "error": "Only a command was heard, so there's nothing to write."}
         if res.skipped:
             return {"ok": False, "error": "No speech found in this recording."}
         log.info("retry %s mode=%s by=%s raw=%r text=%r", name, res.mode, res.cleaned_by, res.raw, res.text)

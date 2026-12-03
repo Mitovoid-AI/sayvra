@@ -14,7 +14,7 @@ import config
 log = logging.getLogger(__name__)
 
 # The repo was called saylo before the rename to sayvra; GitHub redirects the old name to the new one.
-LATEST_URL = "https://api.github.com/repos/Mitovoid-AI/saylo/releases/latest"
+LATEST_URL = "https://api.github.com/repos/Mitovoid-AI/sayvra/releases/latest"
 SOURCES = ("https://github.com/Mitovoid-AI/sayvra/releases/download/",  # installers are only taken from here
            "https://github.com/Mitovoid-AI/saylo/releases/download/")
 SETUP_NAMES = ("Sayvra-Setup.exe", "Saylo-Setup.exe")  # the old name stays in releases until old copies have updated
@@ -44,7 +44,8 @@ def latest(force: bool = False) -> str:
     """The newest released version ("0.1.9"), or "" when GitHub can't be reached. Kept for CHECK_EVERY."""
     if force or time.time() - _last["at"] > CHECK_EVERY:
         try:
-            r = httpx.get(LATEST_URL, headers={"Accept": "application/vnd.github+json"}, timeout=8)
+            # follow_redirects: GitHub answers 301 for a renamed repo (Saylo builds asked .../saylo and saw nothing).
+            r = httpx.get(LATEST_URL, headers={"Accept": "application/vnd.github+json"}, timeout=8, follow_redirects=True)
             r.raise_for_status()
             release = r.json()
             assets = {a.get("name"): a for a in release.get("assets", [])}

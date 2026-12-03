@@ -36,19 +36,19 @@ def skip_reason(wav: bytes, res: Result) -> str:
 
 
 def transcribe(audio: bytes, filename: str, res: Result, tone: str = "Balanced", words: list[str] = (),
-               mode: str = "default"):
+               mode: str = "default", translate: bool = False):
     """Fills res.raw and res.text, or res.skipped when Whisper heard no speech. tone, words (the user's
-    dictionary) and mode (where it's going) shape the transcript and the cleanup; spoken commands ("Hey Sayvra,
-    <x> mode", "translate to English") override mode or translate. Raises httpx errors when the network or
-    Groq fails."""
+    dictionary), mode (where it's going, or the style clicked on the pill) and translate (English clicked on
+    the pill) shape the transcript and the cleanup; spoken commands ("Hey Sayvra, <x> mode", "translate to
+    English") override mode or add translate. Raises httpx errors when the network or Groq fails."""
     prompt = asr.hint(list(dict.fromkeys(["Sayvra", *words])))  # "Sayvra" helps Whisper hear the mode command
     res.raw, t = asr.transcribe(audio, prompt, filename)
     res.asr_ms = t * 1000
     if asr.is_hallucination(res.raw, prompt):
         res.skipped = "no speech heard"
         return
-    spoken, res.translate, text = context.parse_command(res.raw)
-    res.mode = spoken or mode
+    spoken, said_english, text = context.parse_command(res.raw)
+    res.mode, res.translate = spoken or mode, said_english or translate
     if not text:
         res.skipped = "only a command"
         return

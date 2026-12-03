@@ -183,7 +183,8 @@ const enterHooks = {
         live.textContent = ev.raw_pasted ? 'Cleanup was busy, so your words were pasted as heard.'
           : `Done in ${(ev.entry.total_ms / 1000).toFixed(1)} s after you let go`;
         $$('#tabs .tab')[pick.i].classList.add('done');
-      } else if (ev.kind === 'skipped') live.textContent = 'Didn’t catch that. Hold the keys a little longer.';
+      } else if (ev.kind === 'kept') live.textContent = 'Heard only a command. Say your text right after it.';
+      else if (ev.kind === 'skipped') live.textContent = 'Didn’t catch that. Hold the keys a little longer.';
       else if (ev.kind === 'error') { live.textContent = ev.message; toast(ev.message, true); }
     }];
     return () => { listeners = []; };
@@ -234,11 +235,17 @@ const GONE = 'This recording was deleted. Audio is kept for 30 days.';
 function entryHtml(e, isNew) {
   const tools = e.audio ? `<span class="tools" data-audio="${esc(e.audio)}"><button class="play" title="Play recording">▶</button>`
     + `<button class="retry" title="${e.pending ? 'Try sending now' : 'Transcribe again'}">${ICON_RETRY}</button><button class="folder" title="Show in folder">${ICON_FOLDER}</button></span>` : '';
-  // A clip saved while offline has no text yet; one Groq couldn't read keeps its audio to try again.
+  // A clip saved while offline has no text yet; one Groq couldn't read keeps its audio to try again; a run
+  // that was only a command ("Hey Sayvra, WhatsApp mode") typed nothing but keeps what was heard.
   const text = e.pending ? '<span class="note">Waiting to send. Saved on this PC; it goes as soon as you’re back online.</span>'
-    : e.failed ? '<span class="note">Couldn’t transcribe this recording. Press ↻ to try again.</span>' : esc(e.text);
-  return `<div class="entry ${isNew ? 'new' : ''} ${e.pending ? 'pending' : ''}"><time>${fmtTime(e.t)}</time><div>${text}</div><em>${tools}${e.pending ? 'waiting' : (e.total_ms / 1000).toFixed(1) + ' s'}</em></div>`;
+    : e.failed ? '<span class="note">Couldn’t transcribe this recording. Press ↻ to try again.</span>'
+    : e.note ? `<span class="note">${NOTES[e.note] || esc(e.note)}</span>` : esc(e.text);
+  // What Whisper heard, word for word, under the cleaned text.
+  const heard = e.raw && e.raw.trim() !== (e.text || '').trim() ? `<small class="heard">Heard: ${esc(e.raw)}</small>` : '';
+  return `<div class="entry ${isNew ? 'new' : ''} ${e.pending ? 'pending' : ''}"><time>${fmtTime(e.t)}</time><div>${text}${heard}</div><em>${tools}${e.pending ? 'waiting' : (e.total_ms / 1000).toFixed(1) + ' s'}</em></div>`;
 }
+const NOTES = {'only a command': 'Only a command was heard, so nothing was typed.',
+  'cleanup returned nothing': 'Cleanup returned nothing, so nothing was typed.'};
 // Play (one recording at a time; pressing the playing one stops it), transcribe again, show in folder.
 let player = null, playBtn = null;
 document.addEventListener('click', async ev => {
@@ -254,7 +261,7 @@ document.addEventListener('click', async ev => {
     if (!r.ok) return toast(r.error, true);
     if (r.queued) return toast('Trying to send it now…');
     // The same entry can be on Today and in History.
-    if (r.entry) $$('.tools').filter(t => t.dataset.audio === name).forEach(t => t.closest('.entry').children[1].textContent = r.entry.text);
+    if (r.entry) $$('.tools').filter(t => t.dataset.audio === name).forEach(t => t.closest('.entry').outerHTML = entryHtml(r.entry));
     renderStats(r.stats); toast('Transcribed again');
   } else {
     const same = b === playBtn;
@@ -323,6 +330,10 @@ async function showHome() {
         if (!$('#pHistory').classList.contains('hidden')) renderHistory();
         if (!ev.pasted) toast('Your dictation is on the clipboard. Press Ctrl+V to paste it.');
         else if (ev.raw_pasted) toast('Cleanup was busy, so your words were pasted as heard.');
+      } else if (ev.kind === 'kept') {  // only a command: nothing typed, but it's in History with what was heard
+        const empty = $('#today .empty'); if (empty) empty.remove();
+        $('#today').insertAdjacentHTML('afterbegin', entryHtml(ev.entry, true));
+        if (!$('#pHistory').classList.contains('hidden')) renderHistory();
       } else if (ev.kind === 'offline') {
         toast(ev.message);
         renderToday();
